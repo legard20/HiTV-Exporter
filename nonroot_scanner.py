@@ -1884,6 +1884,14 @@ def match_screen_titles_to_groups(
     return matched
 
 
+class SchemaMismatchError(RuntimeError):
+    """
+    Raised when HiTV's storage directory contains raw files or subdirectories
+    but parsing yields 0 valid media items (indicating a possible HiTV app update
+    changed the internal storage or database structure).
+    """
+
+
 class NonRootScanner:
     """
     2-Stage Zero-Root Scanner:
@@ -1898,6 +1906,7 @@ class NonRootScanner:
     def __init__(self, adb: AdbClient, probe_cache: Optional[ProbeCache] = None):
         self.adb = adb
         self.probe_cache = probe_cache or ProbeCache()
+        self.last_scan_raw_entries_count: int = 0
 
     def _try_foreground_screen_titles(self, device: DeviceInfo, groups: List[MediaGroup]) -> Dict[str, str]:
         """
@@ -1941,11 +1950,19 @@ class NonRootScanner:
     ) -> List[MediaGroup]:
         """Stage 1 Fast Scan — typically completes in 5-10 seconds even with 15,000+ chunks."""
         all_groups: List[MediaGroup] = []
+        self.last_scan_raw_entries_count = 0
         for dl_root in device.hitv_roots:
             if cancel_check and cancel_check():
                 raise CancelledError("Scan cancelled.")
             groups = self._fast_scan_single_root(device.serial, dl_root, progress_cb, cancel_check)
             all_groups.extend(groups)
+
+        if not all_groups and self.last_scan_raw_entries_count > 0:
+            raise SchemaMismatchError(
+                f"Found {self.last_scan_raw_entries_count} file(s)/folder(s) inside HiTV's Download directory, "
+                "but 0 valid media items could be parsed. HiTV's internal storage or database structure may have "
+                "changed after an app update. Please generate a Diagnostic Report (Settings -> Export Diagnostics)."
+            )
 
         # Apply any locally cached real titles & identified season numbers
         cached_meta = self.probe_cache.load_title_metadata(device.serial)
@@ -2004,6 +2021,8 @@ class NonRootScanner:
             progress_cb(f"Fast Scan (Stage 1): Indexing HiTV playlists & subtitles in {dl_root}...")
 
         fast_script = f"""
+echo '===RAW_ENTRIES==='
+find '{dl_root}' -mindepth 1 -maxdepth 3 \\( -type f -o \\( -type d ! -path '{exo_root}' \\) \\) 2>/dev/null | head -n 20
 echo '===SUBS==='
 cd '{dl_root}' && stat -c "%n\t%s\t%Y" * 2>/dev/null
 echo '===EXO==='
@@ -2020,6 +2039,7 @@ fi
         if cancel_check and cancel_check():
             raise CancelledError("Scan cancelled.")
 
+        raw_fs_entries: List[str] = []
         raw_sub_stats: List[Tuple[str, int, int]] = []
         by_cid: Dict[int, List[Tuple[int, int, int, str]]] = {}
         cid_mtime: Dict[int, float] = {}
@@ -2033,11 +2053,15 @@ fi
             ln = ln.strip()
             if not ln:
                 continue
-            if ln in ("===SUBS===", "===EXO===", "===M3U8==="):
+            if ln in ("===RAW_ENTRIES===", "===SUBS===", "===EXO===", "===M3U8==="):
                 section = ln
                 continue
 
-            if section == "===SUBS===" and "\t" in ln:
+            if section == "===RAW_ENTRIES===":
+                if ln and ln != exo_root and ln != dl_root:
+                    raw_fs_entries.append(ln)
+
+            elif section == "===SUBS===" and "\t" in ln:
                 parts = ln.split("\t")
                 if len(parts) >= 3:
                     bname, s_sz, s_mtime = os.path.basename(parts[0]), int(parts[1]), int(parts[2])
@@ -2091,6 +2115,9 @@ fi
                                 "sample_seg": first_base,
                             })
                     pending_m3u8 = None
+
+        raw_count = max(len(raw_fs_entries), len(raw_sub_stats) + len(by_cid))
+        self.last_scan_raw_entries_count += raw_count
 
         sub_entries, retry_recovered_keys = recover_and_group_subtitles(raw_sub_stats, dl_root)
 

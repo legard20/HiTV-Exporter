@@ -10,11 +10,14 @@ import shutil
 import subprocess
 import sys
 import tempfile
-from typing import Callable, Dict, List, Optional, Tuple
+import threading
+import time
+from typing import Callable, Dict, List, Optional, Set, Tuple
 
 from PySide6.QtCore import QThread, Signal
 
 from adb_client import AdbClient, CancelledError, WIN_NO_WINDOW
+from auto_namer import guard_output_path_length
 from models import DeviceInfo, EpisodeItem, MediaGroup, sanitize_filename
 from nonroot_scanner import NonRootScanner
 
@@ -238,26 +241,86 @@ def run_ffsubsync(
         gc.collect()
 
 
+def _terminate_process_tree(proc: Optional[subprocess.Popen]) -> None:
+    """Immediately terminate an active subprocess and its full process tree on Windows."""
+    if proc is None:
+        return
+    try:
+        if proc.poll() is not None:
+            return
+    except Exception:
+        return
+    if sys.platform == "win32":
+        try:
+            subprocess.run(
+                ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                capture_output=True,
+                timeout=5,
+                creationflags=WIN_NO_WINDOW,
+            )
+        except Exception:
+            pass
+    try:
+        proc.kill()
+    except Exception:
+        pass
+    try:
+        proc.wait(timeout=3)
+    except Exception:
+        pass
+    for pipe in (proc.stdout, proc.stderr):
+        if pipe is not None:
+            try:
+                pipe.close()
+            except Exception:
+                pass
+
+
+def resolve_unique_output_path(
+    target_path: str,
+    on_log: Optional[Callable[[str], None]] = None,
+) -> Tuple[str, bool]:
+    """
+    Ensure `target_path` never silently overwrites an existing file on disk.
+    If `target_path` already exists, appends `_dup1`, `_dup2`, ... before the extension
+    and logs a clear warning. Returns `(resolved_path, was_collision)`.
+    """
+    if not os.path.exists(target_path):
+        return target_path, False
+
+    stem, ext = os.path.splitext(target_path)
+    idx = 1
+    while True:
+        cand = f"{stem}_dup{idx}{ext}"
+        if not os.path.exists(cand):
+            if on_log:
+                on_log(
+                    f"WARNING: Target file '{os.path.basename(target_path)}' already exists — "
+                    f"saving as '{os.path.basename(cand)}' to prevent overwrite."
+                )
+            return cand, True
+        idx += 1
+
+
 def build_output_path(output_root: str, group: MediaGroup, episode: EpisodeItem, container_ext: str) -> Tuple[str, str]:
-    """Return (full_output_path, metadata_title) for a Movie or Series episode."""
+    """Return (full_output_path, metadata_title) for a Movie or Series episode, guarded for Windows safety & <240 chars."""
     ext = container_ext.lower().lstrip(".")
     clean_show = sanitize_filename(group.title)
 
     if group.is_series:
         ep_num = episode.effective_ep_number(group.start_ep_num, group.use_start_ep_override)
         ep_code = f"S{group.season_number:02d}E{ep_num:02d}"
-        folder = os.path.join(output_root, f"{clean_show} - Season {group.season_number:02d}")
+        folder_name = f"{clean_show} - Season {group.season_number:02d}"
         if episode.official_title and episode.official_title.strip():
             clean_ep_t = sanitize_filename(episode.official_title)
             meta_title = f"{clean_show} - {ep_code} - {clean_ep_t}"
         else:
             meta_title = f"{clean_show} - {ep_code}"
-        out_file = os.path.join(folder, f"{meta_title}.{ext}")
     else:
-        folder = os.path.join(output_root, clean_show)
+        folder_name = clean_show
         meta_title = clean_show
-        out_file = os.path.join(folder, f"{clean_show}.{ext}")
 
+    out_file, _safe_stem = guard_output_path_length(output_root, folder_name, meta_title, ext)
     return out_file, meta_title
 
 
@@ -281,6 +344,8 @@ def remux_media_lossless(
     container_ext: str = "mkv",
     audio_mode: str = "copy",  # 'copy' (default, zero delay) or 'enhanced'
     temp_dir: Optional[str] = None,
+    cancel_check: Optional[Callable[[], bool]] = None,
+    on_process_start: Optional[Callable[[Optional[subprocess.Popen]], None]] = None,
 ) -> List[str]:
     """
     Remux concatenated MPEG-TS into a clean standalone `.mkv` or `.mp4` containing ONLY
@@ -299,8 +364,13 @@ def remux_media_lossless(
     owns_temp = temp_dir is None
     work_dir = temp_dir or tempfile.mkdtemp(prefix="hitv_remux_")
     staged_out = os.path.join(work_dir, f"remux_staged.{ext}")
+    written_sidecars: List[str] = []
+    moved_output = False
 
     try:
+        if cancel_check and cancel_check():
+            raise CancelledError("Export cancelled.")
+
         cmd: List[str] = [
             ffmpeg_path,
             "-y",
@@ -335,16 +405,49 @@ def remux_media_lossless(
             cmd.extend(["-movflags", "+faststart"])
         cmd.append(staged_out)
 
-        res = subprocess.run(cmd, capture_output=True, text=True, timeout=600, creationflags=WIN_NO_WINDOW)
-        if res.returncode != 0:
-            raise RuntimeError(res.stderr.strip() or f"FFmpeg exited with code {res.returncode}")
+        proc = subprocess.Popen(
+            cmd,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            creationflags=WIN_NO_WINDOW,
+        )
+        if on_process_start:
+            on_process_start(proc)
+
+        stderr_txt = ""
+        started_t = time.monotonic()
+        try:
+            while True:
+                if cancel_check and cancel_check():
+                    _terminate_process_tree(proc)
+                    raise CancelledError("Export cancelled.")
+                if (time.monotonic() - started_t) > 600:
+                    _terminate_process_tree(proc)
+                    raise RuntimeError("FFmpeg remux timed out after 600s.")
+                try:
+                    _out_s, err_s = proc.communicate(timeout=0.2)
+                    stderr_txt = err_s or ""
+                    break
+                except subprocess.TimeoutExpired:
+                    continue
+        finally:
+            if on_process_start:
+                on_process_start(None)
+
+        if cancel_check and cancel_check():
+            raise CancelledError("Export cancelled.")
+        if proc.returncode != 0:
+            raise RuntimeError(stderr_txt.strip() or f"FFmpeg exited with code {proc.returncode}")
 
         shutil.move(staged_out, out_path)
+        moved_output = True
 
         # Save subtitles externally as sidecar files right next to the video file (never muxed inside)
-        written_sidecars: List[str] = []
         ordered_langs = [lg for lg in ("ar", "en", "ext") if lg in sub_paths and os.path.isfile(sub_paths[lg])]
         for lg in ordered_langs:
+            if cancel_check and cancel_check():
+                raise CancelledError("Export cancelled.")
             sp = sub_paths[lg]
             sub_ext = ".ass" if sp.lower().endswith(".ass") else ".srt"
             dst_sidecar = build_sidecar_sub_path(out_path, lg, sub_ext)
@@ -354,6 +457,19 @@ def remux_media_lossless(
             written_sidecars.append(dst_sidecar)
 
         return written_sidecars
+    except CancelledError:
+        if moved_output and os.path.exists(out_path):
+            try:
+                os.remove(out_path)
+            except OSError:
+                pass
+        for sc in written_sidecars:
+            if os.path.exists(sc):
+                try:
+                    os.remove(sc)
+                except OSError:
+                    pass
+        raise
     finally:
         if owns_temp:
             shutil.rmtree(work_dir, ignore_errors=True)
@@ -364,17 +480,36 @@ def remux_media_lossless(
                 pass
 
 
+def _parse_ffprobe_duration(stream: dict, fallback_fmt_dur: float) -> float:
+    """Extract stream duration in seconds from stream.duration, Matroska tags.DURATION, or format.duration."""
+    raw_dur = stream.get("duration")
+    if raw_dur is not None and str(raw_dur).strip() not in ("", "N/A"):
+        try:
+            return float(raw_dur)
+        except (TypeError, ValueError):
+            pass
+    tags = stream.get("tags") or {}
+    for k, v in tags.items():
+        if str(k).upper() == "DURATION" and isinstance(v, str):
+            m = re.match(r"^\s*(\d+):(\d{2}):(\d{2}(?:\.\d+)?)\s*$", v)
+            if m:
+                return int(m.group(1)) * 3600.0 + int(m.group(2)) * 60.0 + float(m.group(3))
+    return fallback_fmt_dur
+
+
 def inspect_media_streams(ffprobe_path: str, media_path: str) -> Dict[str, object]:
     """Inspect duration, format/stream start_times, and per-type stream counts via ffprobe."""
     empty = {
         "probed": False,
         "duration_sec": 0.0,
+        "audio_duration_sec": 0.0,
         "start_time": 0.0,
         "video_start_time": 0.0,
         "audio_start_time": 0.0,
         "total_streams": 0,
         "video_streams": 0,
         "audio_streams": 0,
+        "valid_audio_streams": 0,
         "subtitle_streams": 0,
         "subtitle_langs": [],
     }
@@ -400,6 +535,9 @@ def inspect_media_streams(ffprobe_path: str, media_path: str) -> Dict[str, objec
         s_streams = [s for s in streams if s.get("codec_type") == "subtitle"]
         v_start = float(v_streams[0].get("start_time", start_t) or 0.0) if v_streams else 0.0
         a_start = float(a_streams[0].get("start_time", start_t) or 0.0) if a_streams else 0.0
+        a_durs = [_parse_ffprobe_duration(s, dur) for s in a_streams]
+        valid_a_durs = [d for d in a_durs if d > 0.0]
+        audio_dur = max(valid_a_durs) if valid_a_durs else 0.0
         s_langs = [
             str((s.get("tags") or {}).get("language", "und"))
             for s in s_streams
@@ -407,12 +545,14 @@ def inspect_media_streams(ffprobe_path: str, media_path: str) -> Dict[str, objec
         return {
             "probed": True,
             "duration_sec": dur,
+            "audio_duration_sec": audio_dur,
             "start_time": start_t,
             "video_start_time": v_start,
             "audio_start_time": a_start,
             "total_streams": len(streams),
             "video_streams": len(v_streams),
             "audio_streams": len(a_streams),
+            "valid_audio_streams": len(valid_a_durs),
             "subtitle_streams": len(s_streams),
             "subtitle_langs": s_langs,
         }
@@ -424,16 +564,25 @@ def verify_exported_media(
     ffprobe_path: str,
     media_path: str,
     expected_sub_count: int = 0,
+    require_audio: bool = True,
 ) -> Dict[str, object]:
     """
-    Post-export verification using ffprobe: guarantees video stream and every expected
-    soft-embedded subtitle stream exist in the output file.
+    Post-export verification using ffprobe: guarantees a valid video stream, at least one
+    valid audio stream (codec_type == 'audio', duration > 0), and every expected soft-embedded
+    subtitle stream exist in the output file.
     """
     stats = inspect_media_streams(ffprobe_path, media_path)
     if not stats["probed"]:
         return stats
     if int(stats["video_streams"]) < 1:
         raise RuntimeError("Post-export ffprobe check failed: output contains 0 video streams.")
+    if require_audio and (
+        int(stats.get("valid_audio_streams", stats.get("audio_streams", 0))) < 1
+        or float(stats.get("audio_duration_sec", 0.0)) <= 0.0
+    ):
+        raise RuntimeError(
+            "Missing audio track: post-export ffprobe verification found no valid audio stream (duration > 0)."
+        )
     if expected_sub_count > 0 and int(stats["subtitle_streams"]) < expected_sub_count:
         raise RuntimeError(
             f"Post-export ffprobe check failed: expected {expected_sub_count} embedded subtitle stream(s), "
@@ -446,6 +595,19 @@ def probe_media_file(ffprobe_path: str, media_path: str) -> Tuple[float, int]:
     """Return (duration_sec, stream_count) using ffprobe if available."""
     stats = inspect_media_streams(ffprobe_path, media_path)
     return float(stats["duration_sec"]), int(stats["total_streams"])
+
+
+def backup_subtitle_file(sub_path: str) -> Optional[str]:
+    """
+    Create a `.bak` backup copy alongside `sub_path` (e.g. `movie.ar.srt.bak`) before
+    overwriting during subtitle sync/shift. Preserves an existing `.bak` untouched.
+    """
+    if not sub_path or not os.path.isfile(sub_path):
+        return None
+    bak_path = f"{sub_path}.bak"
+    if not os.path.exists(bak_path):
+        shutil.copy2(sub_path, bak_path)
+    return bak_path
 
 
 def _discover_sidecar_subtitles(media_path: str) -> List[str]:
@@ -535,6 +697,7 @@ def sync_exported_file_subtitles(
                 )
                 bname = os.path.basename(sc_path)
                 if ok_sync:
+                    backup_subtitle_file(sc_path)
                     shutil.move(staged_sync, sc_path)
                     synced_ok += 1
                 if on_log:
@@ -631,6 +794,7 @@ def export_episode(
     on_stage: Optional[Callable[[int, str], None]] = None,
     on_log: Optional[Callable[[str], None]] = None,
     cancel_check: Optional[Callable[[], bool]] = None,
+    on_process_start: Optional[Callable[[Optional[subprocess.Popen]], None]] = None,
 ) -> Tuple[str, Dict[str, object], List[str], str]:
     """
     Export a single `EpisodeItem` inside its own dedicated isolated temporary workspace
@@ -641,7 +805,8 @@ def export_episode(
     """
     ext = container_ext.lower().lstrip(".")
     mode = (audio_mode or "copy").strip().lower()
-    out_file, meta_title = build_output_path(output_root, group, episode, ext)
+    raw_out_file, meta_title = build_output_path(output_root, group, episode, ext)
+    out_file, _was_dup = resolve_unique_output_path(raw_out_file, on_log=on_log)
     prefix = label_prefix or f"{meta_title}.{ext}"
 
     if not episode.chunks:
@@ -752,12 +917,15 @@ def export_episode(
             container_ext=ext,
             audio_mode=mode,
             temp_dir=temp_dir,
+            cancel_check=cancel_check,
+            on_process_start=on_process_start,
         )
 
         stats = verify_exported_media(
             ffprobe_path,
             out_file,
             expected_sub_count=0,
+            require_audio=True,
         )
         if len(written_sidecars) != len(local_subs):
             raise RuntimeError(
@@ -804,9 +972,22 @@ class ExportWorker(QThread):
         self.auto_sync_subs = bool(auto_sync_subs)
         self.all_groups = all_groups if all_groups is not None else list({id(g): g for g, _e in jobs}.values())
         self._cancelled = False
+        self._proc_lock = threading.Lock()
+        self._active_proc: Optional[subprocess.Popen] = None
+
+    def _set_active_proc(self, proc: Optional[subprocess.Popen]) -> None:
+        with self._proc_lock:
+            self._active_proc = proc
+            should_kill = self._cancelled and proc is not None
+        if should_kill:
+            _terminate_process_tree(proc)
 
     def request_cancel(self) -> None:
         self._cancelled = True
+        with self._proc_lock:
+            proc = self._active_proc
+        if proc is not None:
+            _terminate_process_tree(proc)
 
     def is_cancelled(self) -> bool:
         return self._cancelled
@@ -848,6 +1029,7 @@ class ExportWorker(QThread):
 
         os.makedirs(self.output_root, exist_ok=True)
         succeeded = 0
+        seen_batch_targets: Set[str] = set()
 
         try:
             for idx, (grp, ep) in enumerate(self.jobs, 1):
@@ -855,11 +1037,22 @@ class ExportWorker(QThread):
                     break
 
                 out_file, meta_title = build_output_path(self.output_root, grp, ep, self.container_ext)
+                norm_target = os.path.normcase(os.path.abspath(out_file))
+                is_batch_dup = norm_target in seen_batch_targets
+                if is_batch_dup:
+                    self.log_message.emit(
+                        f"WARNING: Multiple items resolved to '{os.path.basename(out_file)}' — "
+                        "applying automatic _dup suffix to prevent overwrite."
+                    )
+                else:
+                    seen_batch_targets.add(norm_target)
+
                 label_prefix = f"[{idx}/{total_jobs}] {meta_title}.{self.container_ext}"
 
                 # Skip if already exported cleanly with matching duration and external sidecar subtitles
                 if (
-                    os.path.isfile(out_file)
+                    not is_batch_dup
+                    and os.path.isfile(out_file)
                     and os.path.getsize(out_file) > 5_000_000
                     and not ep.external_sub_path
                     and not self.auto_sync_subs
@@ -922,6 +1115,7 @@ class ExportWorker(QThread):
                         on_stage=on_stage_prog,
                         on_log=self.log_message.emit,
                         cancel_check=self.is_cancelled,
+                        on_process_start=self._set_active_proc,
                     )
                     dur = float(stats["duration_sec"])
                     out_mib = os.path.getsize(exported_path) / (1024 * 1024)
@@ -942,11 +1136,7 @@ class ExportWorker(QThread):
 
                 except CancelledError:
                     self.log_message.emit(f"{label_prefix} -> Cancelled by user.")
-                    if os.path.exists(out_file):
-                        try:
-                            os.remove(out_file)
-                        except OSError:
-                            pass
+                    self.episode_done.emit(ep.episode_id, False, "Cancelled")
                     break
                 except Exception as exc:
                     self.log_message.emit(f"{label_prefix} -> FAILED: {exc}")

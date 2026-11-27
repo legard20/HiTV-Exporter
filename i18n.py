@@ -185,9 +185,13 @@ STRINGS: Dict[str, Dict[str, str]] = {
         "en": "Auto-Identify Movie & Series Titles from Subtitles (Non-Root)",
         "ar": "التعرف التلقائي على أسماء الأفلام والمسلسلات من الترجمة (بدون روت)",
     },
+    "desc_auto_identify_titles": {
+        "en": "Queries extracted show/movie names against external metadata APIs (Wikipedia, TVMaze, Jikan) to resolve official titles & seasons. Disable anytime for strictly offline naming.",
+        "ar": "يبحث عن أسماء الأفلام والمسلسلات المستخرجة عبر واجهات البيانات الخارجية (Wikipedia و TVMaze و Jikan) لتحديد العناوين والمواسم الرسمية. يمكنك إيقافه في أي وقت للعمل بدون إنترنت بالكامل.",
+    },
     "tip_auto_identify_titles": {
-        "en": "Automatically detect real Movie & Series names and Season numbers from .en subtitles in the background (cached locally).",
-        "ar": "التعرف التلقائي في الخلفية على أسماء الأفلام والمسلسلات وأرقام المواسم من ملفات الترجمة الإنجليزية وحفظها محلياً.",
+        "en": "Queries extracted show/movie titles against external metadata APIs (Wikipedia, TVMaze, Jikan) in the background and caches results locally. Disable anytime for offline-only naming.",
+        "ar": "يبحث في الخلفية عن أسماء الأفلام والمسلسلات عبر واجهات البيانات الخارجية (Wikipedia و TVMaze و Jikan) ويحفظ النتائج محلياً. يمكنك إيقافه في أي وقت.",
     },
     "btn_diagnostics": {
         "en": "Export Diagnostics (.zip)",
@@ -445,6 +449,18 @@ STRINGS: Dict[str, Dict[str, str]] = {
     "status_downloading_plain": {
         "en": "Downloading",
         "ar": "قيد التحميل",
+    },
+    "status_cancelled": {
+        "en": "Cancelled",
+        "ar": "ملغى",
+    },
+    "status_missing_audio": {
+        "en": "⚠ Missing audio track",
+        "ar": "⚠ مسار الصوت مفقود",
+    },
+    "schema_mismatch_title": {
+        "en": "HiTV Storage Structure Mismatch",
+        "ar": "تغيّر محتمل في بنية تخزين HiTV",
     },
     "export_done_banner": {
         "en": "Export finished: {ok}/{total} item(s) exported cleanly.",

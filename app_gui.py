@@ -850,7 +850,7 @@ class SettingsDialog(QDialog):
         super().__init__(parent)
         self.setLayoutDirection(Qt.RightToLeft if lang == "ar" else Qt.LeftToRight)
         self.setWindowTitle(tr("settings_title", lang))
-        self.resize(650, 500)
+        self.resize(660, 540)
         self.setStyleSheet(DARK_STYLESHEET)
 
         lay = QVBoxLayout(self)
@@ -900,6 +900,11 @@ class SettingsDialog(QDialog):
         self.chk_auto_identify.setChecked(bool(auto_identify_titles))
         self.chk_auto_identify.setToolTip(tr("tip_auto_identify_titles", lang))
         form.addRow("", self.chk_auto_identify)
+
+        self.lbl_auto_identify_desc = QLabel(tr("desc_auto_identify_titles", lang))
+        self.lbl_auto_identify_desc.setWordWrap(True)
+        self.lbl_auto_identify_desc.setStyleSheet("color: #94A3B8; font-size: 11px; padding-left: 22px;")
+        form.addRow("", self.lbl_auto_identify_desc)
         lay.addWidget(grp_gen)
 
         # 2. Tool Paths (ADB & FFmpeg)
@@ -1499,6 +1504,26 @@ class MediaCardWidget(QFrame):
             self.btn_series_sync.setVisible(
                 any(bool(e.exported_path and os.path.isfile(e.exported_path)) for e in self.group.episodes)
             )
+
+    def mark_episode_job_status(self, episode_id: str, label_text: str, is_warning: bool = False) -> None:
+        """Update an episode row or movie card status pill to reflect Cancelled / Failed / Warning job states."""
+        style = (
+            "background: #422006; color: #FBBF24; border: 1px solid #B45309; "
+            "border-radius: 9px; padding: 2px 8px; font-size: 11px; font-weight: 700;"
+            if is_warning
+            else "background: #1E293B; color: #94A3B8; border: 1px solid #475569; "
+            "border-radius: 9px; padding: 2px 8px; font-size: 11px; font-weight: 700;"
+        )
+        if not self.group.is_series and self.group.episodes:
+            if self.group.episodes[0].episode_id == episode_id:
+                self.pill_status.setText(label_text)
+                self.pill_status.setStyleSheet(style)
+            return
+        for _row, _chk, _code, _name, _sz, st_b, _bsub, _bopen, _bsync, ep in self._ep_rows:
+            if ep.episode_id == episode_id:
+                st_b.setText(label_text)
+                st_b.setStyleSheet(style)
+                break
 
     def apply_season_identification(self, result: dict) -> None:
         """Apply detected season number, prominent Season badge, show name & official episode titles."""
@@ -2463,6 +2488,16 @@ class MainWindow(QMainWindow):
         self.progress_bar.setValue(0)
         self.lbl_progress_status.setText(f"Scan error: {err_msg}")
         self._log(f"ERROR: {err_msg}")
+        if "storage or database structure" in (err_msg or "").lower():
+            self.lbl_library_stats.setText(tr("schema_mismatch_title", self.lang))
+            self.lbl_empty_title.setText(tr("schema_mismatch_title", self.lang))
+            self.lbl_empty_desc.setText(err_msg)
+            self.stack.setCurrentIndex(0)
+            if not self.log_drawer.isVisible():
+                self._toggle_log_drawer()
+            if os.environ.get("QT_QPA_PLATFORM") != "offscreen":
+                QMessageBox.warning(self, tr("schema_mismatch_title", self.lang), err_msg)
+            return
         self.set_disconnected_state(clear_library=True, reason=err_msg)
 
     def _on_scan_completed(self, dev: DeviceInfo, groups: List[MediaGroup]) -> None:
@@ -2731,7 +2766,18 @@ class MainWindow(QMainWindow):
         self.export_worker.start()
 
     def _on_episode_exported(self, episode_id: str, success: bool, path_or_err: str) -> None:
-        if not success or not path_or_err:
+        if not success:
+            err_low = (path_or_err or "").strip().lower()
+            if err_low == "cancelled":
+                lbl = tr("status_cancelled", self.lang)
+                for card in self.cards.values():
+                    card.mark_episode_job_status(episode_id, lbl, is_warning=False)
+            elif "missing audio" in err_low:
+                lbl = tr("status_missing_audio", self.lang)
+                for card in self.cards.values():
+                    card.mark_episode_job_status(episode_id, lbl, is_warning=True)
+            return
+        if not path_or_err:
             return
         self._last_exported_path = path_or_err
         for card in self.cards.values():
@@ -2739,7 +2785,7 @@ class MainWindow(QMainWindow):
 
     def _cancel_active_export(self) -> None:
         if self.export_worker and self.export_worker.isRunning():
-            self._log("Cancellation requested — stopping after active ADB batch...")
+            self._log("Cancellation requested — terminating active FFmpeg process & cleaning partial output...")
             self.lbl_progress_status.setText(tr("progress_cancelling", self.lang))
             self.export_worker.request_cancel()
 

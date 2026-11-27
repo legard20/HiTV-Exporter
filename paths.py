@@ -8,6 +8,9 @@ from typing import List, Optional
 
 from models import ToolPaths
 
+APP_VERSION = "1.1.0"
+
+
 
 def is_frozen() -> bool:
     """Return True when running inside a PyInstaller frozen executable."""

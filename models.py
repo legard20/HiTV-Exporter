@@ -5,11 +5,23 @@ from typing import Any, Dict, List, Optional
 import re
 
 
+WINDOWS_RESERVED_NAMES = frozenset(
+    {"CON", "PRN", "AUX", "NUL"}
+    | {f"COM{i}" for i in range(1, 10)}
+    | {f"LPT{i}" for i in range(1, 10)}
+)
+
+
 def sanitize_filename(name: str) -> str:
-    """Sanitize a string for safe Windows folder and file names."""
+    """Sanitize a string for safe Windows folder and file names (including reserved device names)."""
     cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f]', " - ", name or "")
     cleaned = re.sub(r"\s+", " ", cleaned).strip(" .-_")
-    return cleaned or "Untitled"
+    if not cleaned:
+        return "Untitled"
+    base_part, sep, rest = cleaned.partition(".")
+    if base_part.upper() in WINDOWS_RESERVED_NAMES:
+        cleaned = f"{base_part}_{sep}{rest}" if sep else f"{base_part}_"
+    return cleaned
 
 
 def format_bytes(num_bytes: int) -> str:

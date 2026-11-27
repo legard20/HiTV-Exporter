@@ -10,7 +10,7 @@ from PySide6.QtWidgets import QApplication
 from app_gui import MainWindow
 from i18n import load_app_settings, save_app_settings
 from models import ToolPaths
-from paths import default_export_dir, get_app_base_dir, is_frozen, resolve_runtime_data_dir, resolve_tool_paths
+from paths import APP_VERSION, default_export_dir, get_app_base_dir, is_frozen, resolve_runtime_data_dir, resolve_tool_paths
 from probe_cache import ProbeCache
 
 
@@ -60,6 +60,7 @@ def main() -> int:
     )
     app = QApplication(sys.argv)
     app.setApplicationName("HiTV Exporter")
+    app.setApplicationVersion(APP_VERSION)
     app.setOrganizationName("HiTVExporter")
 
     tools: ToolPaths = resolve_tool_paths(app_dir)

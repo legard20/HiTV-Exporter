@@ -1,16 +1,18 @@
-# HiTV Exporter
+# HiTV Exporter (`v1.1.0`)
 
 A Windows desktop tool for exporting offline movies and TV series cached by the HiTV Android app (`com.hitv.savita`) to your PC over USB (`ADB`).
 
-It operates strictly read-only on the phone (nothing on the device is modified or deleted) and remuxes cached HLS segments losslessly (`ffmpeg -c copy`) into standalone `.mkv` or `.mp4` files with external `.ar.srt` and `.en.srt` subtitle sidecars.
+Verified compatible across HiTV **`v3.13.2` through `v4.3.0`**.
+
+HiTV Exporter is **non-destructive to HiTV app data**: it never modifies or deletes user media, subtitles, or HiTV databases on the phone (using `/data/local/tmp` strictly for temporary read-only helper execution when required). Cached HLS segments are remuxed losslessly (`ffmpeg -c copy`) into standalone `.mkv` or `.mp4` files with external `.ar.srt` and `.en.srt` subtitle sidecars.
 
 ## Features
 
-- Works on both non-rooted and rooted Android devices over USB Debugging.
+- Works on both non-rooted and rooted Android devices over USB Debugging (verified across HiTV `v3.13.2` – `v4.3.0`).
 - Automatically groups episodes by season, recovers retried subtitle/playlist downloads, and resolves interleaved MPEG-TS segment chains using Continuity Counters and PTS timestamps.
 - Handles out-of-order concurrent downloads automatically (using Windows built-in speech recognition for English audio and VAD speech-envelope matching for other languages when needed).
-- Detects movie/series titles and season numbers from subtitles (or directly from the phone screen), with manual editing supported.
-- Exports lossless video/audio `.mkv` or `.mp4` files alongside UTF-8 `.ar.srt` and `.en.srt` files, with optional audio loudness normalization and subtitle synchronization (`ffsubsync`).
+- Detects movie/series titles and season numbers from subtitles (or directly from the phone screen), with an optional online auto-naming toggle in Settings (enabled by default; queries Wikipedia/TVMaze/Jikan) and manual editing supported.
+- Exports lossless video/audio `.mkv` or `.mp4` files alongside UTF-8 `.ar.srt` and `.en.srt` files, with post-remux `ffprobe` audio stream verification, duplicate filename protection (`_dup1`, `_dup2`), Windows reserved-name and path-length guards, automatic `.bak` subtitle backups before sync, and optional audio loudness normalization and subtitle synchronization (`ffsubsync`).
 - English (LTR) and Arabic (RTL) interface.
 - Default export folder is `D:\HiTV_Exports` if a `D:` drive exists, otherwise `Downloads\HiTV_Exports` in your user folder.
 
@@ -57,4 +59,4 @@ python -m PyInstaller --noconfirm --clean HiTV_Exporter.spec
 
 ## License & Third-Party Tools
 
-See [CREDITS.md](CREDITS.md) for third-party library and binary attributions.
+Licensed under the [MIT License](LICENSE). See [CREDITS.md](CREDITS.md) for third-party library and binary attributions.

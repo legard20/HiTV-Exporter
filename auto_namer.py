@@ -4,6 +4,7 @@ import base64
 from collections import Counter
 import html
 import json
+import os
 import re
 from typing import Callable, Dict, List, Optional, Set, Tuple
 import urllib.parse
@@ -12,7 +13,8 @@ import urllib.request
 from PySide6.QtCore import QThread, Signal
 
 from adb_client import AdbClient
-from models import DeviceInfo, MediaGroup
+from models import DeviceInfo, MediaGroup, WINDOWS_RESERVED_NAMES, sanitize_filename
+from paths import APP_VERSION
 from nonroot_scanner import (
     FRANCHISE_JACCARD_THRESHOLD,
     cluster_franchise_seasons_offline,
@@ -37,7 +39,75 @@ HITV_DETAIL_WEB_URL = "https://www.hitv.vip/detail/{movie_id}"
 WIKIPEDIA_SEARCH_URL = "https://en.wikipedia.org/w/api.php"
 JIKAN_CHAR_SEARCH_URL = "https://api.jikan.moe/v4/characters"
 JIKAN_CHAR_ANIME_URL = "https://api.jikan.moe/v4/characters/{char_id}/anime"
-_USER_AGENT = "HiTV-Exporter/2.3 (Offline Media Studio)"
+_USER_AGENT = f"HiTV-Exporter/{APP_VERSION} (Offline Media Studio)"
+MAX_SAFE_PATH_LEN = 240
+
+
+def sanitize_windows_filename(name: str, max_length: int = 120) -> str:
+    """
+    Sanitize a filename or base stem for Windows:
+      - Removes illegal characters (`<>:"/\\|?*` and control chars).
+      - Guards against Windows reserved device names (`CON`, `PRN`, `AUX`, `NUL`,
+        `COM1`–`COM9`, `LPT1`–`LPT9`, case-insensitive, before extension) by appending `_`.
+      - Truncates overly long segments cleanly to `max_length`.
+    """
+    cleaned = sanitize_filename(name)
+    if max_length > 0 and len(cleaned) > max_length:
+        base_part, sep, ext_part = cleaned.rpartition(".")
+        if sep and ext_part and len(ext_part) <= 8 and base_part:
+            keep = max(1, max_length - len(ext_part) - 1)
+            trunc_base = base_part[:keep].rstrip(" .-_") or "Untitled"
+            cleaned = f"{trunc_base}.{ext_part}"
+        else:
+            cleaned = cleaned[:max_length].rstrip(" .-_") or "Untitled"
+        # Re-check reserved name in case truncation produced one (e.g. 'CON...')
+        head, dot, tail = cleaned.partition(".")
+        if head.upper() in WINDOWS_RESERVED_NAMES:
+            cleaned = f"{head}_{dot}{tail}" if dot else f"{head}_"
+    return cleaned
+
+
+def guard_output_path_length(
+    output_root: str,
+    folder_name: str,
+    file_stem: str,
+    ext: str,
+    max_path_len: int = MAX_SAFE_PATH_LEN,
+) -> Tuple[str, str]:
+    """
+    Build `(full_output_path, safe_file_stem)` guaranteed to avoid Windows reserved
+    device names and stay strictly under `max_path_len` (default 240) characters.
+    """
+    ext_clean = (ext or "mkv").lower().lstrip(".")
+    safe_folder = sanitize_windows_filename(folder_name, max_length=120)
+    safe_stem = sanitize_windows_filename(file_stem, max_length=160)
+
+    def _join(fld: str, stm: str) -> str:
+        return os.path.join(output_root, fld, f"{stm}.{ext_clean}")
+
+    full_path = _join(safe_folder, safe_stem)
+    if len(full_path) >= max_path_len:
+        # First trim file_stem while keeping a readable minimum (>= 16 chars if possible)
+        excess = len(full_path) - (max_path_len - 1)
+        target_stem_len = max(12, len(safe_stem) - excess)
+        safe_stem = sanitize_windows_filename(safe_stem, max_length=target_stem_len)
+        full_path = _join(safe_folder, safe_stem)
+
+    if len(full_path) >= max_path_len:
+        # Next trim folder_name if output_root + folder_name is still too long
+        excess = len(full_path) - (max_path_len - 1)
+        target_folder_len = max(8, len(safe_folder) - excess)
+        safe_folder = sanitize_windows_filename(safe_folder, max_length=target_folder_len)
+        full_path = _join(safe_folder, safe_stem)
+
+    if len(full_path) >= max_path_len:
+        # Final fallback: trim file_stem to whatever exact budget remains
+        overhead = len(os.path.join(output_root, safe_folder, f".{ext_clean}"))
+        budget = max(4, (max_path_len - 1) - overhead)
+        safe_stem = sanitize_windows_filename(safe_stem, max_length=budget)
+        full_path = _join(safe_folder, safe_stem)
+
+    return full_path, safe_stem
 
 # Common capitalized English words that appear mid-sentence (pronouns, honorifics, calendar, exclamations)
 _NON_NAME_CAPITALIZED = {

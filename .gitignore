@@ -2,6 +2,7 @@
 dist/
 build/
 release/
+_backup_v1.0.0/
 *.spec.bak
 
 # Archives & installers

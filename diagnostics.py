@@ -15,6 +15,7 @@ import zipfile
 
 from adb_client import AdbClient, HITV_PKG
 from models import DeviceInfo
+from paths import APP_VERSION
 from root_scanner import RootScanner
 
 
@@ -179,6 +180,7 @@ def export_diagnostics_zip(
         secrets.append(device.serial)
 
     sys_info = {
+        "app_version": APP_VERSION,
         "generated_utc": datetime.utcnow().strftime("%Y-%m-%dT%H:%M:%SZ"),
         "host_os": platform.platform(),
         "python_version": sys.version.split()[0],
