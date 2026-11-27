@@ -1,0 +1,51 @@
+# Build & release artifacts
+dist/
+build/
+release/
+*.spec.bak
+
+# Archives & installers
+*.zip
+*.rar
+*.7z
+
+# Python bytecode & test caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Virtual environments & IDE configs
+.venv/
+venv/
+env/
+.env
+.vscode/
+.idea/
+
+# Runtime user state, caches, settings & logs
+data/
+probe_cache.db
+probe_cache.db-shm
+probe_cache.db-wal
+probe_cache.json
+settings.ini
+settings.json
+*.log
+
+# Bundled external binaries (keep tools/ folder instructions, exclude heavy binaries if desired)
+tools/*.exe
+tools/*.dll
+
+# Exported or temporary media & subtitle files
+HiTV_Exports/
+*.mkv
+*.mp4
+*.ts
+*.m3u8
+*.exo
+*.srt
+*.ass
+*.vtt
