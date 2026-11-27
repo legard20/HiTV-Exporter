@@ -2006,6 +2006,232 @@ class HiTVExporterCoreTests(unittest.TestCase):
             r"C:\Users\Friend\Downloads\HiTV_Exports",
         )
 
+    def test_32_v110_reserved_filenames_and_path_length_guard(self) -> None:
+        from auto_namer import MAX_SAFE_PATH_LEN, guard_output_path_length, sanitize_windows_filename
+        from exporter import build_output_path
+        from models import sanitize_filename
+        from paths import APP_VERSION
+
+        self.assertEqual(APP_VERSION, "1.1.0")
+        for reserved in ("CON", "con", "PRN", "AUX", "NUL", "nul", "COM1", "com9", "LPT1", "lpt9"):
+            san = sanitize_filename(reserved)
+            self.assertTrue(san.endswith("_"), f"Expected trailing '_' for {reserved}, got {san}")
+            self.assertEqual(sanitize_windows_filename(f"{reserved}.mkv"), f"{reserved}_.mkv")
+
+        # Reserved movie title in build_output_path produces CON_.mkv inside CON_\
+        ep = EpisodeItem("1", "10", 0, 1, "Ep 1", 1200.0, 1000, "Ready", 10, 10)
+        grp_con = MediaGroup(movie_id="10", title="CON", raw_title="CON", is_series=False, episodes=[ep])
+        out_con, _meta = build_output_path(r"D:\HiTV_Exports", grp_con, ep, "mkv")
+        self.assertTrue(out_con.endswith(r"CON_\CON_.mkv"), f"Unexpected reserved output path: {out_con}")
+
+        # Long show + episode titles stay strictly under 240 chars
+        long_show = "Super Ultra Extremely Long Anime Series Title " * 5
+        long_ep_title = "The Incredibly Verbose Episode Subtitle That Keeps Going Forever " * 5
+        ep_long = EpisodeItem(
+            "2", "20", 0, 1, "Ep 1", 1200.0, 1000, "Ready", 10, 10, official_title=long_ep_title
+        )
+        grp_long = MediaGroup(
+            movie_id="20", title=long_show, raw_title=long_show, is_series=True, season_number=1, episodes=[ep_long]
+        )
+        out_long, _meta_long = build_output_path(r"D:\HiTV_Exports\Nested\Folder", grp_long, ep_long, "mkv")
+        self.assertLess(len(out_long), MAX_SAFE_PATH_LEN)
+        self.assertTrue(out_long.endswith(".mkv"))
+
+        p_guarded, _stem = guard_output_path_length(r"D:\HiTV_Exports", "A" * 180, "B" * 180, "mp4")
+        self.assertLess(len(p_guarded), 240)
+
+    def test_33_v110_duplicate_episode_suffix_and_no_overwrite(self) -> None:
+        from exporter import resolve_unique_output_path
+
+        with tempfile.TemporaryDirectory() as td:
+            base_p = os.path.join(td, "Show - S01E01.mkv")
+            logs: list[str] = []
+
+            p0, dup0 = resolve_unique_output_path(base_p, on_log=logs.append)
+            self.assertEqual(p0, base_p)
+            self.assertFalse(dup0)
+            self.assertEqual(logs, [])
+
+            with open(base_p, "wb") as f:
+                f.write(b"ORIGINAL_EP_CONTENT")
+
+            p1, dup1 = resolve_unique_output_path(base_p, on_log=logs.append)
+            self.assertTrue(dup1)
+            self.assertEqual(p1, os.path.join(td, "Show - S01E01_dup1.mkv"))
+            self.assertTrue(any("WARNING" in ln and "_dup1" in ln for ln in logs))
+
+            with open(p1, "wb") as f:
+                f.write(b"SECOND_EP_CONTENT")
+
+            p2, dup2 = resolve_unique_output_path(base_p, on_log=logs.append)
+            self.assertTrue(dup2)
+            self.assertEqual(p2, os.path.join(td, "Show - S01E01_dup2.mkv"))
+            # Original file untouched
+            with open(base_p, "rb") as f:
+                self.assertEqual(f.read(), b"ORIGINAL_EP_CONTENT")
+
+    def test_34_v110_missing_audio_verification_failure(self) -> None:
+        tools = resolve_tool_paths(PROJECT_ROOT)
+        if not tools.ffmpeg or not os.path.isfile(tools.ffmpeg) or not tools.ffprobe or not os.path.isfile(tools.ffprobe):
+            self.skipTest("ffmpeg/ffprobe not available on test host")
+
+        with tempfile.TemporaryDirectory() as td:
+            # 1. Video-only MKV (no audio stream) MUST fail verify_exported_media with "Missing audio track"
+            video_only_mkv = os.path.join(td, "no_audio.mkv")
+            subprocess.run(
+                [
+                    tools.ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+                    "-f", "lavfi", "-i", "testsrc=duration=1.5:size=320x180:rate=24",
+                    "-c:v", "libx264", "-pix_fmt", "yuv420p", "-an", video_only_mkv,
+                ],
+                check=True,
+                creationflags=WIN_NO_WINDOW,
+            )
+            with self.assertRaises(RuntimeError) as ctx:
+                verify_exported_media(tools.ffprobe, video_only_mkv, expected_sub_count=0)
+            self.assertIn("Missing audio track", str(ctx.exception))
+
+            # 2. Valid video + audio MKV MUST pass
+            av_mkv = os.path.join(td, "with_audio.mkv")
+            subprocess.run(
+                [
+                    tools.ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+                    "-f", "lavfi", "-i", "testsrc=duration=1.5:size=320x180:rate=24",
+                    "-f", "lavfi", "-i", "sine=frequency=440:duration=1.5",
+                    "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", av_mkv,
+                ],
+                check=True,
+                creationflags=WIN_NO_WINDOW,
+            )
+            stats = verify_exported_media(tools.ffprobe, av_mkv, expected_sub_count=0)
+            self.assertGreaterEqual(int(stats["valid_audio_streams"]), 1)
+            self.assertGreater(float(stats["audio_duration_sec"]), 0.0)
+
+    def test_35_v110_subtitle_bak_backup_and_preserve_original(self) -> None:
+        from exporter import backup_subtitle_file
+
+        with tempfile.TemporaryDirectory() as td:
+            srt_path = os.path.join(td, "movie.ar.srt")
+            orig_content = "1\n00:00:01,000 --> 00:00:03,000\nOriginal subtitle text\n"
+            with open(srt_path, "w", encoding="utf-8") as f:
+                f.write(orig_content)
+
+            bak_path = backup_subtitle_file(srt_path)
+            self.assertEqual(bak_path, srt_path + ".bak")
+            self.assertTrue(os.path.isfile(bak_path))
+            with open(bak_path, encoding="utf-8") as fb:
+                self.assertEqual(fb.read(), orig_content)
+
+            # Mutate the .srt (simulating a second sync/shift) and verify original .bak is preserved untouched
+            with open(srt_path, "w", encoding="utf-8") as f:
+                f.write("1\n00:00:02,000 --> 00:00:04,000\nShifted subtitle text\n")
+            bak_path_2 = backup_subtitle_file(srt_path)
+            self.assertEqual(bak_path_2, bak_path)
+            with open(bak_path, encoding="utf-8") as fb:
+                self.assertEqual(fb.read(), orig_content)
+
+    def test_36_v110_schema_mismatch_detection_and_settings_toggle(self) -> None:
+        from models import ToolPaths
+        from nonroot_scanner import NonRootScanner, SchemaMismatchError
+        from app_gui import SettingsDialog
+        from PySide6.QtWidgets import QApplication
+
+        dl_root = "/sdcard/Android/data/com.hitv.savita/files/Download"
+        dev = DeviceInfo("DEV_SCHEMA", "Phone", "15", 35, False, [dl_root])
+
+        class _FakeAdb:
+            def __init__(self, payload: str):
+                self.payload = payload
+
+            def shell_stdin_bytes(self, serial, script, as_root=False, timeout=60):
+                return self.payload.encode("utf-8")
+
+        with tempfile.TemporaryDirectory() as td:
+            pc = ProbeCache(os.path.join(td, "schema_test.db"))
+
+            # 1. Genuinely empty HiTV download folder -> returns [] cleanly
+            empty_out = "===RAW_ENTRIES===\n===SUBS===\n===EXO===\n"
+            groups_empty = NonRootScanner(adb=_FakeAdb(empty_out), probe_cache=pc).scan(dev)  # type: ignore[arg-type]
+            self.assertEqual(groups_empty, [])
+
+            # 2. Files/directories exist inside HiTV storage path, but 0 parsed items -> raises SchemaMismatchError
+            changed_out = (
+                "===RAW_ENTRIES===\n"
+                f"{dl_root}/new_storage_v5/episode_01.bin\n"
+                f"{dl_root}/catalog_v5.db\n"
+                "===SUBS===\n"
+                "===EXO===\n"
+            )
+            with self.assertRaises(SchemaMismatchError) as ctx:
+                NonRootScanner(adb=_FakeAdb(changed_out), probe_cache=pc).scan(dev)  # type: ignore[arg-type]
+            msg = str(ctx.exception).lower()
+            self.assertIn("storage or database structure", msg)
+            self.assertIn("diagnostic", msg)
+
+        # 3. Online auto-naming toggle enabled by default in SettingsDialog with external API description
+        os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+        _app = QApplication.instance() or QApplication([])
+        dlg = SettingsDialog(
+            lang="en",
+            container_ext="mkv",
+            audio_mode="copy",
+            auto_sync_subs=False,
+            ffsubsync_ok=True,
+            tools=ToolPaths(),
+            diagnostics_cb=lambda: None,
+        )
+        self.assertTrue(dlg.chk_auto_identify.isChecked())
+        desc_txt = dlg.lbl_auto_identify_desc.text()
+        self.assertIn("Wikipedia", desc_txt)
+        self.assertIn("TVMaze", desc_txt)
+        dlg.close()
+
+    def test_37_v110_hard_cancel_ffmpeg_cleans_partial_output(self) -> None:
+        from adb_client import CancelledError
+        from exporter import remux_media_lossless
+
+        tools = resolve_tool_paths(PROJECT_ROOT)
+        if not tools.ffmpeg or not os.path.isfile(tools.ffmpeg):
+            self.skipTest("ffmpeg not available on test host")
+
+        with tempfile.TemporaryDirectory() as td:
+            sample_ts = os.path.join(td, "cancel_src.ts")
+            subprocess.run(
+                [
+                    tools.ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+                    "-f", "lavfi", "-i", "testsrc=duration=4.0:size=320x180:rate=24",
+                    "-f", "lavfi", "-i", "sine=frequency=440:duration=4.0",
+                    "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac",
+                    "-f", "mpegts", sample_ts,
+                ],
+                check=True,
+                creationflags=WIN_NO_WINDOW,
+            )
+            out_mkv = os.path.join(td, "partial_cancelled.mkv")
+            seen_procs: list = []
+            cancel_flag = [False]
+
+            def _on_proc(p):
+                if p is not None:
+                    seen_procs.append(p)
+                    cancel_flag[0] = True
+
+            with self.assertRaises(CancelledError):
+                remux_media_lossless(
+                    ffmpeg_path=tools.ffmpeg,
+                    ts_path=sample_ts,
+                    sub_paths={},
+                    out_path=out_mkv,
+                    meta_title="Cancel Test",
+                    container_ext="mkv",
+                    audio_mode="enhanced",
+                    cancel_check=lambda: cancel_flag[0],
+                    on_process_start=_on_proc,
+                )
+            self.assertTrue(seen_procs, "Expected ffmpeg Popen process to be registered")
+            self.assertIsNotNone(seen_procs[0].poll(), "Expected ffmpeg process to be terminated on cancel")
+            self.assertFalse(os.path.exists(out_mkv), "Partial output file must not remain after cancel")
+
 
 if __name__ == "__main__":
     unittest.main()
